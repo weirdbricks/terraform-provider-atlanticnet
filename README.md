@@ -108,6 +108,18 @@ provider "atlanticnet" {
 }
 ```
 
+### Timeouts
+
+Server creation waits up to 10 minutes for the instance to reach `RUNNING`
+(builds normally finish in seconds; a busy region can queue them for several
+minutes). Set `ATLANTICNET_INSTANCE_TIMEOUT` (a Go duration, e.g. `20m`) to
+change that wait. A create that times out errors out with the instance id in
+the message; the server itself keeps building and must be terminated through
+the API or the console - it never reaches terraform state. `terminate-instance`
+is retried for up to 2 minutes while the API refuses it (it answers
+`result=false` while a server is still building), so a destroy never silently
+leaves a live server behind.
+
 ## Example Usage
 
 ```hcl

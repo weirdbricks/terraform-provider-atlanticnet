@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -23,7 +24,31 @@ const (
 	DefaultBaseURL = "https://cloudapi.atlantic.net/"
 	APIVersion     = "2010-12-30"
 	defaultTimeout = 60 * time.Second
+
+	// How long to wait for a Cloud Server to be built before giving up. Builds
+	// normally finish in seconds, but a busy region can queue them for several
+	// minutes (USEAST1 exceeded the old 3-minute wait on 2026-12-07, and every
+	// give-up left the still-building server billed and invisible to terraform
+	// state). Overridable for slower regions.
+	defaultInstanceWait = 10 * time.Minute
+	instanceWaitEnv     = "ATLANTICNET_INSTANCE_TIMEOUT"
+
+	// terminate-instance answers result=false while a server is still
+	// building and refuses the termination; poll before giving up.
+	defaultTerminateWait = 2 * time.Minute
+	defaultPollInterval  = 15 * time.Second
 )
+
+// instanceWaitTimeout is the create/resize wait: defaultInstanceWait unless
+// ATLANTICNET_INSTANCE_TIMEOUT names a Go duration.
+func instanceWaitTimeout() time.Duration {
+	if v := os.Getenv(instanceWaitEnv); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			return d
+		}
+	}
+	return defaultInstanceWait
+}
 
 // APIError represents a structured error returned by the Atlantic.Net API.
 type APIError struct {
@@ -41,16 +66,37 @@ type Client struct {
 	PrivateKey string
 	BaseURL    string
 	HTTPClient *http.Client
+	// PollInterval and TerminateWait bound the status polling in create and
+	// delete; zero means the defaults, and they are fields so tests can
+	// shrink the waits.
+	PollInterval  time.Duration
+	TerminateWait time.Duration
 }
 
 // New creates a new API client with the given credentials.
 func New(accessKey, privateKey string) *Client {
 	return &Client{
-		AccessKey:  accessKey,
-		PrivateKey: privateKey,
-		BaseURL:    DefaultBaseURL,
-		HTTPClient: &http.Client{Timeout: defaultTimeout},
+		AccessKey:     accessKey,
+		PrivateKey:    privateKey,
+		BaseURL:       DefaultBaseURL,
+		HTTPClient:    &http.Client{Timeout: defaultTimeout},
+		PollInterval:  defaultPollInterval,
+		TerminateWait: defaultTerminateWait,
 	}
+}
+
+func (c *Client) pollInterval() time.Duration {
+	if c.PollInterval > 0 {
+		return c.PollInterval
+	}
+	return defaultPollInterval
+}
+
+func (c *Client) terminateWait() time.Duration {
+	if c.TerminateWait > 0 {
+		return c.TerminateWait
+	}
+	return defaultTerminateWait
 }
 
 // sign computes the HMAC-SHA256 signature required by the Atlantic.Net API.
@@ -328,7 +374,7 @@ func (c *Client) RunInstance(in RunInstanceInput) (*Instance, error) {
 	}
 
 	instanceID := str(item, "instanceid")
-	return c.waitForInstance(instanceID, "RUNNING", 3*time.Minute)
+	return c.waitForInstance(instanceID, "RUNNING", instanceWaitTimeout())
 }
 
 // GetInstance returns details for a single Cloud Server.
@@ -358,46 +404,97 @@ func (c *Client) ResizeInstance(id, planName string) (*Instance, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resize-instance failed: %w", err)
 	}
-	return c.waitForInstance(id, "RUNNING", 3*time.Minute)
+	return c.waitForInstance(id, "RUNNING", instanceWaitTimeout())
 }
 
-// TerminateInstance deletes a Cloud Server.
+// TerminateInstance deletes a Cloud Server. The API answers result=false and
+// refuses the termination while a server is still building; reading that as
+// success silently dropped the live server from terraform state. So the
+// result is verified and retried until the server settles, and a refusal that
+// outlasts terminateWait is an error the caller can see.
 func (c *Client) TerminateInstance(id string) error {
+	deadline := time.Now().Add(c.terminateWait())
+	last := ""
+	for {
+		terminated, note, err := c.terminateOnce(id)
+		if err != nil {
+			return err
+		}
+		if terminated {
+			return nil
+		}
+		last = note
+		// A server already gone (or going) is terminated as far as terraform
+		// is concerned, however the API words the refusal.
+		if inst, err := c.GetInstance(id); err == nil &&
+			(inst.Status == "REMOVED" || inst.Status == "TERMINATED") {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("terminate-instance: server %s not terminated (result=false: %s)", id, last)
+		}
+		time.Sleep(c.pollInterval())
+	}
+}
+
+// terminateOnce issues one terminate-instance call and reports whether the
+// API confirmed it in its result field, plus its message when it did not.
+func (c *Client) terminateOnce(id string) (bool, string, error) {
 	resp, err := c.do("terminate-instance", map[string]string{"instanceid": id})
 	if err != nil {
-		return fmt.Errorf("terminate-instance failed: %w", err)
+		return false, "", fmt.Errorf("terminate-instance failed: %w", err)
 	}
 	// Check if the API returned an error in the response body
 	if errObj, ok := resp["error"].(map[string]interface{}); ok {
 		if msg, ok := errObj["message"].(string); ok {
-			return fmt.Errorf("terminate-instance API error: %s", msg)
+			return false, "", fmt.Errorf("terminate-instance API error: %s", msg)
 		}
 	}
-	return nil
+	set, _ := resp["terminate-instanceresponse"].(map[string]interface{})
+	instSet, _ := set["instancesSet"].(map[string]interface{})
+	for _, raw := range instSet {
+		item, ok := raw.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if str(item, "result") == "true" {
+			return true, "", nil
+		}
+		return false, str(item, "message"), nil
+	}
+	// No confirmation entry at all: nothing left to terminate.
+	return true, "", nil
 }
 
 // waitForInstance polls describe-instance until the desired status is reached.
+// A transient describe failure (network hiccup, malformed body) never aborts
+// the wait: the server keeps building, and giving up on a healthy instance is
+// exactly what leaks it - the caller then has no id in state to clean up.
 func (c *Client) waitForInstance(id, want string, timeout time.Duration) (*Instance, error) {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		inst, err := c.GetInstance(id)
 		if err != nil {
-			return nil, err
+			var apiErr *APIError
+			if errors.As(err, &apiErr) {
+				return nil, err
+			}
+		} else {
+			// Ensure ID is set (describe-instance response may not include it)
+			if inst.ID == "" {
+				inst.ID = id
+			}
+			// Accept PROVISIONED or RUNNING status as success
+			if inst.Status == "PROVISIONED" || inst.Status == "RUNNING" {
+				return inst, nil
+			}
+			// Check for terminal states
+			switch inst.Status {
+			case "FAILED", "REMOVED", "ERROR":
+				return nil, fmt.Errorf("instance %s entered terminal status %q", id, inst.Status)
+			}
 		}
-		// Ensure ID is set (describe-instance response may not include it)
-		if inst.ID == "" {
-			inst.ID = id
-		}
-		// Accept PROVISIONED or RUNNING status as success
-		if inst.Status == "PROVISIONED" || inst.Status == "RUNNING" {
-			return inst, nil
-		}
-		// Check for terminal states
-		switch inst.Status {
-		case "FAILED", "REMOVED", "ERROR":
-			return nil, fmt.Errorf("instance %s entered terminal status %q", id, inst.Status)
-		}
-		time.Sleep(15 * time.Second)
+		time.Sleep(c.pollInterval())
 	}
 	return nil, fmt.Errorf("timed out after %s waiting for instance %s", timeout, id)
 }

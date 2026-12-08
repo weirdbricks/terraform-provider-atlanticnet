@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/weirdbricks/terraform-provider-atlanticnet/internal/client"
 )
@@ -364,5 +366,153 @@ func TestTerminateInstance(t *testing.T) {
 	}
 	if !called {
 		t.Error("terminate-instance was never called")
+	}
+}
+
+// ─── Instance lifecycle waits ──────────────────────────────────────────────
+
+func TestInstanceWaitTimeoutEnvOverridesTheDefault(t *testing.T) {
+	t.Setenv("ATLANTICNET_INSTANCE_TIMEOUT", "20ms")
+	srv, c := newMockServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("Action") == "run-instance" {
+			respond(w, map[string]interface{}{
+				"run-instanceresponse": map[string]interface{}{
+					"instancesSet": map[string]interface{}{
+						"item": map[string]interface{}{"instanceid": "12345"},
+					},
+				},
+			})
+			return
+		}
+		respond(w, map[string]interface{}{
+			"describe-instanceresponse": map[string]interface{}{
+				"instanceSet": map[string]interface{}{
+					"item": map[string]interface{}{"InstanceId": "12345", "vm_status": "BUILDING"},
+				},
+			},
+		})
+	})
+	defer srv.Close()
+	c.PollInterval = time.Millisecond
+
+	_, err := c.RunInstance(client.RunInstanceInput{ServerName: "web-01", ImageID: "img", PlanName: "G3.2GB", VMLocation: "USEAST1"})
+	if err == nil || !strings.Contains(err.Error(), "timed out after 20ms waiting for instance 12345") {
+		t.Fatalf("expected the env-configured 20ms wait to time out naming the instance, got %v", err)
+	}
+}
+
+func TestRunInstanceSurvivesTransientDescribeErrors(t *testing.T) {
+	// A describe-instance hiccup must not abort the wait: the server keeps
+	// building, and giving up on a healthy instance leaks it.
+	describes := 0
+	srv, c := newMockServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("Action") {
+		case "run-instance":
+			respond(w, map[string]interface{}{
+				"run-instanceresponse": map[string]interface{}{
+					"instancesSet": map[string]interface{}{
+						"item": map[string]interface{}{"instanceid": "12345"},
+					},
+				},
+			})
+		case "describe-instance":
+			describes++
+			if describes <= 2 {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte("not json"))
+				return
+			}
+			respond(w, map[string]interface{}{
+				"describe-instanceresponse": map[string]interface{}{
+					"instanceSet": map[string]interface{}{
+						"item": map[string]interface{}{"InstanceId": "12345", "vm_status": "RUNNING"},
+					},
+				},
+			})
+		}
+	})
+	defer srv.Close()
+	c.PollInterval = time.Millisecond
+
+	inst, err := c.RunInstance(client.RunInstanceInput{ServerName: "web-01", ImageID: "img", PlanName: "G3.2GB", VMLocation: "USEAST1"})
+	if err != nil {
+		t.Fatalf("RunInstance() error: %v", err)
+	}
+	if inst.Status != "RUNNING" {
+		t.Errorf("expected status RUNNING, got %q", inst.Status)
+	}
+	if describes != 3 {
+		t.Errorf("expected 2 transient failures then success (3 describes), got %d", describes)
+	}
+}
+
+func TestTerminateInstanceRetriesARefusedTermination(t *testing.T) {
+	// terminate-instance answers result=false while a server is still
+	// building; that is a refusal, not a silent success.
+	calls := 0
+	srv, c := newMockServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("Action") {
+		case "terminate-instance":
+			calls++
+			result := "false"
+			if calls >= 2 {
+				result = "true"
+			}
+			respond(w, map[string]interface{}{
+				"terminate-instanceresponse": map[string]interface{}{
+					"instancesSet": map[string]interface{}{
+						"item": map[string]interface{}{"InstanceId": "12345", "result": result, "message": "building"},
+					},
+				},
+			})
+		default:
+			respond(w, map[string]interface{}{
+				"describe-instanceresponse": map[string]interface{}{
+					"instanceSet": map[string]interface{}{
+						"item": map[string]interface{}{"InstanceId": "12345", "vm_status": "BUILDING"},
+					},
+				},
+			})
+		}
+	})
+	defer srv.Close()
+	c.PollInterval = time.Millisecond
+
+	if err := c.TerminateInstance("12345"); err != nil {
+		t.Fatalf("TerminateInstance() error: %v", err)
+	}
+	if calls != 2 {
+		t.Errorf("expected 2 terminate attempts, got %d", calls)
+	}
+}
+
+func TestTerminateInstanceFailsWhenTheRefusalOutlastsTheWait(t *testing.T) {
+	srv, c := newMockServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("Action") {
+		case "terminate-instance":
+			respond(w, map[string]interface{}{
+				"terminate-instanceresponse": map[string]interface{}{
+					"instancesSet": map[string]interface{}{
+						"item": map[string]interface{}{"InstanceId": "12345", "result": "false", "message": "building"},
+					},
+				},
+			})
+		default:
+			respond(w, map[string]interface{}{
+				"describe-instanceresponse": map[string]interface{}{
+					"instanceSet": map[string]interface{}{
+						"item": map[string]interface{}{"InstanceId": "12345", "vm_status": "BUILDING"},
+					},
+				},
+			})
+		}
+	})
+	defer srv.Close()
+	c.PollInterval = time.Millisecond
+	c.TerminateWait = 5 * time.Millisecond
+
+	err := c.TerminateInstance("12345")
+	if err == nil || !strings.Contains(err.Error(), "server 12345 not terminated") {
+		t.Fatalf("expected a not-terminated error, got %v", err)
 	}
 }
